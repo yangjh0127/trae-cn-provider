@@ -75,6 +75,7 @@ const CATALOG = {
         config_switch: true,
         usage: 'chat_completion',
         context_window_tokens: { dev: 116000 },
+        reasoning_effort_config: { options: ['light', 'high'], default_level: 'high' },
         display_config: { display_name: 'GLM-5.2' },
         model_detail_list: [{ model_name: 'glm-5.2__dev', prompt_max_tokens: 100000 }],
       },
@@ -183,26 +184,83 @@ await test('apply() registers the provider, the adapter and the mount', async ()
     assertEqual(plugin.name, 'trae-cn-provider', 'plugin name');
     assert(plugin.inject.includes('llm'), "inject includes 'llm'");
 
-    assertEqual(calls.providers.length, 1, 'one configurable provider registered');
+    assertEqual(calls.providers.length, 2, 'one configurable provider registered');
     assertEqual(calls.providers[0].provider, 'trae-cn', 'provider id');
     assertEqual(calls.providers[0].settingsNs, 'trae-cn', 'settings namespace follows the patch row id');
 
-    assertEqual(calls.adapters.length, 1, 'one adapter registered');
+    assertEqual(calls.adapters.length, 2, 'one adapter registered');
     assertEqual(calls.adapters[0].providers, ['trae-cn'], 'adapter owns the trae-cn route');
     const adapter = calls.adapters[0].adapter;
     // cordis rejects an adapter whose providerInfo().id does not match the route.
     assertEqual(adapter.providerInfo('trae-cn').id, 'trae-cn', 'providerInfo id matches the route');
 
-    const models = await adapter.listModels('trae-cn');
-    assert(models.length === 1, `internal nodes filtered out, got ${models.map((m) => m.id).join(',')}`);
-    assertEqual(models[0].id, 'glm-5.2', 'catalog model id');
-
-    assertEqual(calls.mounts.length, 1, 'OpenAI surface mounted');
+    assertEqual(await adapter.listModels('trae-cn'), [], 'unchecked models are hidden');
+    const models = await adapter.catalog('trae-cn');
+    assertEqual(models.map((model) => model.id), ['glm-5.2'], 'settings still see the full catalog');
+    assertEqual(calls.adapters[1].providers, ['trae-cn-enterprise'], 'enterprise owns a separate route');
+    assertEqual(calls.mounts.length, 2, 'OpenAI and settings surfaces mounted');
     assertEqual(calls.mounts[0].kind, 'prefix', 'mount is a prefix route');
     assertEqual(calls.mounts[0].path, '/trae-cn', 'mount prefix');
     assert(api?.adapter, 'apply returns the adapter handle');
   } finally {
     mock.restore();
+  }
+});
+
+await test('model settings flow through to the picker and stay separate per account', async () => {
+  const realFetch = globalThis.fetch;
+  const mock = mockFetch(() => CATALOG);
+  const filename = path.join(path.dirname(CRED_FILE), 'enterprise-credentials.json');
+  fs.writeFileSync(filename, JSON.stringify({ ...STUB_CREDS, host: 'https://console.enterprise.trae.cn' }));
+  const { ctx, calls } = makeCtx();
+  plugin.apply(ctx, { mountOpenAIEndpoint: false, ...ENV });
+  const listener = await serveMount(calls.mounts[0]);
+  function request(account, action, body) {
+    const headers = { 'x-trae-settings': '1' };
+    const options = body ? { method: 'POST', body: JSON.stringify(body), headers } : { headers };
+    return realFetch(listener.base + calls.mounts[0].path + '?account=' + account + '&action=' + action, options);
+  }
+  try {
+    const { models } = await (await request('personal', 'catalog')).json();
+    assertEqual(models[0].enabled, false, 'new model starts unchecked');
+    const overrides = { id: 'glm-5.2', enabled: true, contextWindow: 64000, efforts: ['light'] };
+    const response = await request('personal', 'models', [overrides]);
+    assertEqual(response.status, 200, 'model settings saved');
+    const personal = calls.adapters[0].adapter;
+    const enterprise = calls.adapters[1].adapter;
+    assertEqual((await personal.listModels('trae-cn')).map(({ id }) => id), ['glm-5.2'], 'selected model is in the picker');
+    assertEqual(await enterprise.listModels('trae-cn-enterprise'), [], 'same enterprise model remains unchecked');
+    const resolved = await personal.resolveModel('trae-cn', 'glm-5.2');
+    assertEqual(resolved.context.contextWindow, 64000, 'context override reaches runtime');
+    assertEqual(resolved.reasoning.efforts.map(({ id }) => id), ['light'], 'reasoning override reaches runtime');
+    const bad = await request('personal', 'models', [{ ...overrides, efforts: ['unknown'] }]);
+    assertEqual(bad.status, 400, 'unknown effort rejected');
+    const nextHost = makeCtx();
+    plugin.apply(nextHost.ctx, { mountOpenAIEndpoint: false, ...ENV });
+    assertEqual((await nextHost.calls.adapters[0].adapter.listModels('trae-cn')).length, 1, 'new host reads persisted settings');
+    await request('personal', 'models', [{ ...overrides, enabled: false }]);
+    assertEqual(await personal.listModels('trae-cn'), [], 'unchecking removes the model');
+  } finally {
+    listener.server.close();
+    fs.rmSync(filename, { force: true });
+    mock.restore();
+  }
+});
+
+await test('legacy enterprise credentials migrate without becoming a personal login', async () => {
+  const filename = path.join(path.dirname(CRED_FILE), 'enterprise-credentials.json');
+  const legacy = { ...STUB_CREDS, host: 'https://console.enterprise.trae.cn' };
+  fs.writeFileSync(CRED_FILE, JSON.stringify(legacy));
+  const { ctx, calls } = makeCtx();
+  try {
+    const api = plugin.apply(ctx, { mountOpenAIEndpoint: false, ...ENV });
+    const enterprise = await calls.adapters[1].adapter.requireCredentials();
+    assertEqual(enterprise.host, legacy.host, 'enterprise route preserves the original tenant');
+    assertEqual(await api.store.read(), null, 'enterprise credentials are not available on the personal route');
+    assertEqual(JSON.parse(fs.readFileSync(filename, 'utf8')).host, legacy.host, 'enterprise login is persisted independently');
+  } finally {
+    fs.rmSync(filename, { force: true });
+    writeStubCredentials();
   }
 });
 
@@ -338,7 +396,7 @@ await test('apply() tolerates a host without the webServer service', async () =>
   const { ctx, calls } = makeCtx({ withWebServer: false });
   try {
     plugin.apply(ctx, { credentialSource: 'oauth', ideVersion: ENV.ideVersion, appVersionCode: ENV.appVersionCode });
-    assertEqual(calls.adapters.length, 1, 'adapter still registered');
+    assertEqual(calls.adapters.length, 2, 'adapter still registered');
     assertEqual(calls.mounts.length, 0, 'no mount without a web server');
   } finally {
     mock.restore();
@@ -354,17 +412,17 @@ await test('a missing credential is a clear error, never a crash or a leak', asy
   try {
     // apply() itself must stay inert with no login present.
     plugin.apply(ctx, { credentialSource: 'oauth', ideVersion: ENV.ideVersion, appVersionCode: ENV.appVersionCode });
-    assertEqual(calls.adapters.length, 1, 'the adapter is still registered');
+    assertEqual(calls.adapters.length, 2, 'the adapter is still registered');
 
     let caught;
     try {
-      await calls.adapters[0].adapter.listModels('trae-cn');
+      await calls.adapters[0].adapter.resolveModel('trae-cn', 'glm-5.2');
     } catch (err) {
       caught = err;
     }
     assert(caught, 'asking for models rejects rather than returning garbage');
     assertEqual(caught.code, 'MISSING_CREDENTIAL', 'a stable code');
-    assert(/trae-login/.test(caught.message), 'the message names the login command');
+    assert(/Settings → TRAE/.test(caught.message), 'the message names the login settings');
     assert(!/fake-access-token|fake-refresh-token/.test(caught.message), 'no token in the message');
   } finally {
     writeStubCredentials();
@@ -430,49 +488,5 @@ await test('the Windows browser launcher keeps the whole authorize URL intact', 
   // Nothing is listening for the callback here; the loopback server is closed
   // when `webLogin` times out, and this suite does not wait for it.
 });
-
-await test('the login command returns a result the host accepts', async () => {
-  // `CommandResult` is a closed union validated at the registry boundary by
-  // @deepseek-ai/dsh-commands (`normalizeResult` in its lib/index.js), which
-  // throws `command "<name>" returned unknown result kind "<kind>"`. The entry
-  // used to return { kind: 'text', text }, so /trae-login completed the login
-  // and then threw on return — and nothing here caught it, because the suite
-  // asserted registration but never the handler's return value.
-  const { commandSuccess, commandFailure } = await load('lib/support.js');
-
-  // Mirrors the host's rules, quoted from that source.
-  const assertCommandResult = (label, value) => {
-    assert(value && typeof value === 'object', `${label}: handler must return a CommandResult`);
-    assert('kind' in value, `${label}: missing kind`);
-    if (value.kind === 'success') {
-      assert(
-        value.text === undefined || typeof value.text === 'string',
-        `${label}: success text must be a string when supplied`,
-      );
-      return;
-    }
-    if (value.kind === 'error') {
-      assert(
-        typeof value.text === 'string' && value.text.trim().length > 0,
-        `${label}: error text must be a non-empty string`,
-      );
-      return;
-    }
-    throw new Error(`${label}: unknown result kind "${String(value.kind)}"`);
-  };
-
-  assertCommandResult('commandSuccess', commandSuccess('已登录'));
-  assertCommandResult('commandFailure', commandFailure('登录失败：示例'));
-  assertEqual(commandSuccess('x').kind, 'success', "the success kind is 'success', not 'text'");
-  assertEqual(commandFailure('x').kind, 'error', "the failure kind is 'error'");
-  assertEqual(commandFailure('x').text, 'x', 'the failure field is `text`, not `message`');
-
-  // A success result without text is legal in the host's shape.
-  assertCommandResult('commandSuccess(undefined)', commandSuccess(undefined));
-});
-
-// Referenced so the fixture is not mistaken for dead code if the suites change.
-assert(TraeProvider, 'the OpenAI surface provider is importable');
-assert(STUB_CREDS.token.startsWith('fake-'), 'the fixture token is obviously fake');
 
 console.log(process.exitCode ? 'smoke-plugin: FAILED' : 'smoke-plugin: PASSED');

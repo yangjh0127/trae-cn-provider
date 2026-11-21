@@ -8,7 +8,9 @@ import path from 'node:path';
 import { parseExpiry, CRED_DIR, hostPlatform } from './env.js';
 
 const API_HOST = 'https://api.trae.cn';
-const AUTHORIZE_URL = 'https://www.trae.cn/authorization';
+const PERSONAL_AUTHORIZE_URL = 'https://www.trae.cn/authorization';
+const ENTERPRISE_HOST = 'https://console.enterprise.trae.cn';
+
 const CLIENT_ID = 'ono9krqynydwx5';
 const EXCHANGE_PATH = '/trae/api/v3/oauth/ExchangeToken';
 const SIMPLE_REFRESH_PATH = '/cloudide/api/v3/trae/oauth/ExchangeToken';
@@ -18,6 +20,14 @@ const DEBUG_LOG = path.join(CRED_DIR, 'login-debug.log');
 const b64url = (buf) => Buffer.from(buf).toString('base64url');
 
 /** 生成设备密钥对与 DeviceInfo（登录与刷新必须用同一对，服务端会校验签名） */
+export function isEnterpriseAccount(creds) {
+  if (typeof creds?.isEnterprise === 'boolean') return creds.isEnterprise;
+  return Boolean(creds?.host && ![
+    'https://api.trae.cn', 'https://www.trae.cn', 'https://api.trae.com.cn',
+    'https://api.trae.ai', 'https://www.trae.ai', 'https://api-sg-central.trae.ai',
+  ].includes(creds.host.replace(/\/+$/, '')));
+}
+
 export function createDevice(ideVersion) {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
   const platform = hostPlatform();
@@ -227,10 +237,12 @@ export function redactSearch(search) {
  * @param {object} opts
  * @param {string} opts.ideVersion
  * @param {(url:string)=>void} [opts.onAuthorizeUrl] 拿到授权链接时回调
+ * @param {'personal' | 'enterprise'} [opts.account]
  * @param {(msg:string)=>void} [opts.onProgress]
  * @param {number} [opts.timeoutMs]
  */
-export async function webLogin({ ideVersion, onAuthorizeUrl, onProgress, timeoutMs = 30 * 60 * 1000 } = {}) {
+export async function webLogin({ ideVersion, account, onAuthorizeUrl, onProgress, timeoutMs = 30 * 60 * 1000 } = {}) {
+  const authHost = account === 'enterprise' ? ENTERPRISE_HOST : API_HOST;
   const device = createDevice(ideVersion);
   const verifier = b64url(crypto.randomBytes(48));
   const challenge = b64url(crypto.createHash('sha256').update(verifier).digest());
@@ -246,7 +258,7 @@ export async function webLogin({ ideVersion, onAuthorizeUrl, onProgress, timeout
 
   const creds = {
     clientId: CLIENT_ID,
-    host: API_HOST,
+    host: authHost,
     deviceInfo: device.deviceInfo,
     privateKeyPem: device.privateKeyPem,
     publicKeyPem: device.publicKeyPem,
@@ -254,6 +266,7 @@ export async function webLogin({ ideVersion, onAuthorizeUrl, onProgress, timeout
 
   const loginPromise = new Promise((resolve, reject) => {
     let settled = false;
+    let processing = false;
     const finish = (fn, arg) => {
       if (settled) return;
       settled = true;
@@ -284,16 +297,25 @@ export async function webLogin({ ideVersion, onAuthorizeUrl, onProgress, timeout
         return;
       }
 
+      if (settled || processing) return respond(409, 'Authorization in progress');
+      processing = true;
       (async () => {
         try {
           if (parsed.kind === 'credentials') {
+            if (parsed.creds.host) {
+              const host = new URL(parsed.creds.host);
+              if (host.origin !== parsed.creds.host || host.protocol !== 'https:' ||
+                  !/(^|\.)trae\.(cn|com\.cn|ai)$/.test(host.hostname)) {
+                throw new Error('Invalid TRAE authorization host');
+              }
+            }
             Object.assign(creds, parsed.creds);
             if (!creds.refreshToken) throw new Error('回调未携带 refreshToken');
             if (!creds.userId) throw new Error('回调未携带 UserID');
             log('已从回调直接取得登录凭据（无需换码）');
           } else {
             log(`已收到授权码（解析方式: ${parsed.strategy}），正在换取令牌…`);
-            applyToken(creds, await postJson(`${API_HOST}${EXCHANGE_PATH}`, {
+            applyToken(creds, await postJson(`${authHost}${EXCHANGE_PATH}`, {
               ClientID: CLIENT_ID,
               AuthCode: parsed.code,
               CodeVerifier: verifier,
@@ -301,7 +323,7 @@ export async function webLogin({ ideVersion, onAuthorizeUrl, onProgress, timeout
               IDEVersion: ideVersion,
             }));
             const user = await postJson(
-              `${API_HOST}${USER_INFO_PATH}`,
+              `${authHost}${USER_INFO_PATH}`,
               { ReqSource: 'IDE', IDEVersion: ideVersion },
               { 'x-cloudide-token': creds.token },
             );
@@ -309,12 +331,17 @@ export async function webLogin({ ideVersion, onAuthorizeUrl, onProgress, timeout
             if (!creds.userId) throw new Error('账号查询未通过验证');
             creds.username = String(user.Username || user.Name || '');
           }
+          if (account && isEnterpriseAccount(creds) !== (account === 'enterprise')) {
+            throw new Error('The authorized account does not match the selected edition');
+          }
           creds.editionId = 'cn';
-          respond(200, `登录成功${creds.username ? `（${creds.username}）` : ''}，请返回终端`);
+          respond(200, account ? '登录成功，请返回 DeepSeek Harness 设置页' : '登录成功，请返回终端');
           finish(resolve, creds);
         } catch (err) {
-          console.error(`[login] 换取令牌失败: ${err.message}`);
-          respond(400, '换取令牌失败，请回终端查看原因并重试');
+          processing = false;
+          if (account) finish(reject, err);
+          else console.error(`[login] 换取令牌失败: ${err.message}`);
+          respond(400, account ? '授权失败，请返回 TRAE 设置页重试' : '换取令牌失败，请回终端查看原因并重试');
         }
       })();
     });
@@ -339,7 +366,10 @@ export async function webLogin({ ideVersion, onAuthorizeUrl, onProgress, timeout
     });
     params.set('x_device_id', device.deviceInfo.DeviceID);
     params.set('x_machine_id', device.deviceInfo.MachineID);
-    const authorizeUrl = `${AUTHORIZE_URL}?${params.toString()}`;
+    const authorizeEndpoint = account === 'enterprise'
+      ? new URL('/authorization', ENTERPRISE_HOST).href
+      : PERSONAL_AUTHORIZE_URL;
+    const authorizeUrl = `${authorizeEndpoint}?${params.toString()}`;
     if (onAuthorizeUrl) onAuthorizeUrl(authorizeUrl);
     else loginMessage(authorizeUrl);
   });

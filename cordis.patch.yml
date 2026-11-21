@@ -35,8 +35,7 @@
         appVersionCode: 20260901
         # x-ide-version; empty means detect it from the local Trae install.
         ideVersion: ''
-        displayName: 'Trae CN'
-        loginCommand: trae-login
+        displayName: 'TRAE 个人版'
         settingsNs: trae-cn-provider
         mountOpenAIEndpoint: true
         # Mount prefix on the host web server. The mounted handler owns the

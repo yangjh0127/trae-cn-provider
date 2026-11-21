@@ -188,8 +188,8 @@ await test('missing credentials raise LlmError MISSING_CREDENTIAL, not a crash',
   }
   assert(caught instanceof llm.LlmError, 'is an LlmError');
   assertEqual(caught.code, 'MISSING_CREDENTIAL', 'code');
-  assert(/trae-login/.test(caught.message), 'message names the login command');
-  assert(/trae-login/.test(logger.text()), 'log line names the login command');
+  assert(/Settings → TRAE/.test(caught.message), 'message names the login command');
+  assert(/设置 → TRAE/.test(logger.text()), 'log line names the login command');
   assert(!/fake-access-token|fake-refresh-token/.test(caught.message + logger.text()), 'no token in message or log');
 });
 

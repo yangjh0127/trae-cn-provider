@@ -103,9 +103,9 @@ export function hostPlatform(env = process.env, platform = process.platform) {
 export const CRED_DIR = process.env.TRAE_PROXY_CRED_DIR || path.join(os.homedir(), '.trae-proxy');
 export const CRED_FILE = path.join(CRED_DIR, 'credentials.json');
 
-export function loadCredentials() {
+export function loadCredentials(file = CRED_FILE) {
   try {
-    const raw = fs.readFileSync(CRED_FILE, 'utf8');
+    const raw = fs.readFileSync(file, 'utf8');
     const creds = JSON.parse(raw);
     // 设备密钥/DeviceInfo 只在走 ECDSA 刷新流程时必需；
     // 网页回调直接下发凭据的情况用简单的 refreshToken 流程即可。
@@ -113,17 +113,17 @@ export function loadCredentials() {
     return creds;
   } catch (err) {
     if (err.code === 'ENOENT') return null;
-    throw new Error(`读取凭据失败 (${CRED_FILE}): ${err.message}`);
+    throw new Error(`读取凭据失败 (${file}): ${err.message}`);
   }
 }
 
-export function saveCredentials(creds) {
+export function saveCredentials(creds, file = CRED_FILE) {
   fs.mkdirSync(CRED_DIR, { recursive: true, mode: 0o700 });
-  const tmp = `${CRED_FILE}.${process.pid}.tmp`;
+  const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(creds, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, CRED_FILE);
-  fs.chmodSync(CRED_FILE, 0o600);
-  return CRED_FILE;
+  fs.renameSync(tmp, file);
+  fs.chmodSync(file, 0o600);
+  return file;
 }
 
 // TokenExpireAt 可能是秒/毫秒时间戳，也可能是 ISO 字符串。

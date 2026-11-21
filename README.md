@@ -67,16 +67,12 @@ dsh plugin --profile desktop add trae-cn-provider
 
 ### `oauth`（默认，推荐）
 
-在 DSH 里执行登录命令（默认 `/trae-login`），会打开浏览器到 Trae 官方授权页：
+在 DSH 的「设置 → TRAE」中选择「个人会员版」或「企业版」，点击「浏览器登录」并完成授权。个人版从 `www.trae.cn/authorization` 发起，企业版从 `console.enterprise.trae.cn/authorization` 发起。登录完成后回到设置页，勾选所需模型并点击「保存设置」。
 
-```
-https://www.trae.cn/authorization?...&auth_callback_url=http://127.0.0.1:<port>/authorize
-```
-
-**实测发现：Trae 的回调不是下发授权码，而是直接把凭据塞进回调参数**（`userJwt` 是 URL 编码的 JSON，含 `Token` / `RefreshToken` / `TokenExpireAt`；`userInfo` 含 `UserID` / `Name`）。所以不存在「换码」这一步。回调只在 `127.0.0.1` 上临时监听，拿完即关。
-
-凭据默认落在 `~/.trae-proxy/credentials.json`（权限 `0600`）。若 DSH 的 `credentials` 服务可用，会优先存进那里。
-目录可以用环境变量 `TRAE_PROXY_CRED_DIR` 覆盖（测试用它做隔离；也可以在你想把凭据放到别处时用）。
+- 「TRAE 个人版」与「TRAE 企业版」分别出现在对话框的模型列表中。同名模型按供应商区分。
+- 模型默认未勾选。上下文长度留空时使用上游默认值。思考模式可以从当前模型支持的档位中选择。
+- 两个版本分别保存凭据和模型设置。个人版沿用原有 `trae-cn` 供应商 ID 和个人 OAuth 凭据。企业版使用 `trae-cn-enterprise`，旧版企业 OAuth 凭据会迁入企业版独立存储。
+- 独立 CLI 的登录、以及挂载的原有 OpenAI 兼容路径仍使用独立 CLI 对应的凭据文件或个人版凭据。DSH 设置页的 OAuth 回调监听在本机 `127.0.0.1`，完成后关闭。
 
 #### Windows：`Authorization failed: Error: 参数异常，请重新登录`
 
@@ -144,7 +140,6 @@ if(!loginTraceId||!authCallbackURL||!deviceId||!authFrom)return"missing-params";
     appVersionCode: 20260901     # 必须是纯整数，见下方说明
     ideVersion: ''               # 留空 = 从本机 Trae 安装读取
     displayName: Trae CN
-    loginCommand: trae-login
     mountOpenAIEndpoint: true
     openAIPath: /trae-cn        # 挂载前缀（不是 base URL）：对外接口为 /trae-cn/v1/...
     allowBrowserOrigins: []     # 默认 []：带 Origin 头的浏览器请求一律 403
@@ -551,7 +546,6 @@ unknown              2           0      0%       0         0       2
 - 因此：**access token 的有效期就是「不用重新登录」的上限**（实测 `TokenExpireDuration` 是 14 天）。
 
 插件对此的处理：
-- **`/trae-login` 的返回值必须符合宿主的 `CommandResult` 联合类型**。`@deepseek-ai/dsh-commands` 会在注册边界校验它（其 `lib/index.js` 的 `normalizeResult`），不合规就抛 `command "<名字>" returned unknown result kind "<kind>"`。它只接受两种形状：`{ kind: 'success', text?: string }` 与 `{ kind: 'error', text: string }`（**字段名是 `text`**，错误文本且必须非空）。这条以前写成 `{ kind: 'text' }`，于是**每次 `/trae-login` 都会先把登录做完、再在返回的那一刻抛错**。离线套件当时只验证了命令「已注册」而没验证它的返回值，所以没抓到；现在由 `lib/support.js` 的 `commandSuccess` / `commandFailure` 统一产出，并有测试对着上面这条契约守着。
 - **`prepareCall().stream()` 必须直接返回一个 AsyncIterable，不能返回「解析成 AsyncIterable 的 Promise」**。`dsh-llm@0.2.0-rc.2` 的 `adapterStream` 对 `dispatch(...)` 的返回值**同步**解引用 `[Symbol.asyncIterator]()`，拿到 Promise 就直接抛 `dispatch(...)[Symbol.asyncIterator] is not a function` —— 于是**每一次 Trae 模型调用都是立刻失败**。这条以前把 `stream` 对准了 async 的 `streamWithInfo`（它 `await` 之后才返回 chunk 生成器，等于返回 Promise）。现在由 `prepareCall()` 返回 `stream: (options) => this.streamPrepared(...)`，`streamPrepared` 是一个 async generator，`yield* await this.streamWithInfo(...)` 把「先用 Promise 完成建连、再把 chunk 流扇出」的既有时序原样保留；`test/smoke-plugin.js` 里有对着同步契约（`typeof dispatched[Symbol.asyncIterator] === 'function'`）的回归测试守着。
 - **企业版/租户主机上会在两个刷新端点之间自动降级**。需要设备签名的 `/trae/api/v3/oauth/ExchangeToken` 在 `console.enterprise.trae.cn` 这类租户主机上**根本不存在**（网关回 404 + HTML），而免签名的 `/cloudide/api/v3/trae/oauth/ExchangeToken` 存在。所以刷新会先试签名那条，**只有在端点确实缺失（404/405）时**才退到免签名那条；如果服务器是**主动拒绝**签名，则原样抛出，绝不悄悄降级到更弱的流程。
 - **access token 还没真过期时，刷新失败不致命**。`needsRefresh()` 提前 30 分钟触发，所以这半小时内一次短暂刷新失败会**降级为警告 + 继续用现有凭据**，而不是把本来还能成功的请求打掉。只有 token 真的过期了才硬失败。
@@ -700,7 +694,7 @@ smoke 测试全部用 stub fetch 拦截上游，**不需要凭据、不联网**�
 - `smoke-client.js` — 上游客户端与凭据：企业版刷新主机、双响应信封、回调解析、tc 解密
 - `smoke-plugin.js` — **插件入口 `apply()`**：Config 是否是可被 cordis 校验的 Standard Schema、provider/adapter 是否按契约注册、挂载的 OpenAI 接口是否真的能应答，以及 **`prepareCall().stream()` 同步返回 AsyncIterable**（防 `[Symbol.asyncIterator] is not a function` 回归）
 - `smoke-quota.js` — 额度快照与 4008：摘要解析、405/business-code 报错、`formatQuota` 的零余额提示，以及 `4008` 的错误消息里必须带上 `notify_usage` 的额度
-- `smoke-login.js` — **`/trae-login` 命令全链路**：命令注册 → `webLogin` → 授权链接 → **合成 Trae 的真实回调** → 凭据落盘。它把 `openInApp` 换成桩（否则会真的弹出浏览器），并用 `TRAE_PROXY_CRED_DIR` 隔离凭据文件，**不会碰你真实的登录态**
+- `smoke-login.js` — 个人版和企业版设置页 HTTP → 浏览器授权链接 → 合成回调 → 隔离的凭据文件。
 - `smoke-gateway.js` — **网关模式**：省略 `stream` 必须回 JSON 而非 SSE（否则官方 SDK 全部解析失败）、key 的哈希鉴权与明文回读、旧库自动迁移（补 `secret` 列）、中文 label 仍生成 `sk-<stem>-` 形状、停用与未知 key 可区分、日上限的边界（100/100 即触顶、被拒的请求不占额度、中断的请求占额度）、删 key 后历史用量仍在、**流式多 chunk 只写一行**、4008 记为 `upstream_error`、超限在**读请求体之前**就 429、中途断开记为 `aborted`、管理页鉴权与 `/v1` key 完全分离、跨站 POST 被拒，以及无 store 时仍退回单 key 模式。它用真实 `node:sqlite`（内存或临时文件）跑出真实 SQL，只 mock 上游 fetch
 
 另有两个**需要联网的手动脚本**（不在 `npm run check` 里）：
@@ -973,7 +967,7 @@ WARNING provider=custom base_url=http://127.0.0.1:19387/trae-cn/v1
 
 两个前提：
 
-- **凭据只有一份。** 消费方（Hermes）只是 HTTP 客户端，不持有 Trae 凭据；登录与刷新全部由本插件负责。DSH 里 `/trae-login` 一次，两边同时可用。
+- **凭据只有一份。** 消费方（Hermes）只是 HTTP 客户端，不持有 Trae 凭据；登录与刷新全部由本插件负责。从「设置 → TRAE」登录个人版后，DSH 和兼容接口可以共用这份个人版凭据。
 - **端点要常驻。** 想脱离 DSH，就用上面的独立进程，并配 LaunchAgent（见本节末尾）。
 
 ### 报错对照

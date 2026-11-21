@@ -1,20 +1,7 @@
 #!/usr/bin/env node
-// test/smoke-login.js - offline end-to-end test of the `/trae-login` command.
-//
-// The plugin's login path (command registration -> webLogin -> authorize URL ->
-// callback -> credential write) had no coverage: `lib/index.js` reaches the
-// command registry through `ctx.get('commands')`, which the adapter/client
-// suites never provide, so that whole branch was dead code under test.
-//
-// Nothing here touches the network or a browser:
-//   * `openInApp` is stubbed, so `openBrowser()` never spawns the system opener.
-//   * global `fetch` is a landmine, and the only request made is the *synthetic*
-//     loopback callback, sent with the real fetch captured beforehand.
-//   * HOME is redirected to a scratch dir before the plugin loads, so a bug here
-//     can never overwrite the real ~/.trae-proxy/credentials.json.
-//
-//   node test/smoke-login.js
+// Offline test of both settings-page login flows.
 import crypto from 'node:crypto';
+import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -36,7 +23,7 @@ const realFetch = globalThis.fetch;
 const CRED_FILE = path.join(SCRATCH, '.trae-proxy', 'credentials.json');
 const ENV = { ideVersion: '3.4.1', appVersionCode: 20260401, ideVersionCode: '20260401', source: 'test' };
 
-function makeCtx({ commands = true } = {}) {
+function makeCtx() {
   const registered = [];
   const opened = [];
   const ctx = {
@@ -47,9 +34,7 @@ function makeCtx({ commands = true } = {}) {
       return typeof disposer === 'function' ? disposer : () => {};
     },
     get(name) {
-      if (name === 'commands') {
-        return commands ? { register: (definition) => (registered.push(definition), () => {}) } : undefined;
-      }
+      if (name === 'webServer') return { register: (route) => registered.push(route) };
       // Stubbed so `openBrowser()` cannot spawn the real system opener.
       if (name === 'openInApp') return { openUrl: (url) => opened.push(url) };
       return undefined;
@@ -62,82 +47,92 @@ function makeCtx({ commands = true } = {}) {
   return { ctx, registered, opened };
 }
 
-await test('the login command registers and drives the browser flow', async () => {
-  const { ctx, registered, opened } = makeCtx();
-  // Any provider HTTP call during login is a bug: the credential callback path
-  // is deliberately exchange-free.
-  const mock = mockFetch((url) => {
-    throw new Error(`unexpected upstream call during login: ${url}`);
-  });
-  try {
-    plugin.apply(ctx, { credentialSource: 'oauth', ...ENV });
+for (const account of ['personal', 'enterprise']) {
+  await test(account + ' settings login uses its own authorization and credential store', async () => {
+    const { ctx, registered, opened } = makeCtx();
+    const mock = mockFetch(() => { throw new Error('unexpected upstream call during login'); });
+    plugin.apply(ctx, { credentialSource: 'oauth', mountOpenAIEndpoint: false, ...ENV });
+    const server = http.createServer(registered[0].handler);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = 'http://127.0.0.1:' + server.address().port + registered[0].path + '?account=' + account;
+    const headers = { 'x-trae-settings': '1' };
+    const enterprise = account === 'enterprise';
+    const file = enterprise ? path.join(path.dirname(CRED_FILE), 'enterprise-credentials.json') : CRED_FILE;
+    try {
+      const unauthenticated = await realFetch(base + '&action=status');
+      assertEqual(unauthenticated.status, 403, 'ordinary browser navigations cannot read settings');
+      const start = await realFetch(base + '&action=login', { method: 'POST', headers });
+      assertEqual(start.status, 202, 'settings route starts login');
+      await realFetch(base + '&action=login', { method: 'POST', headers });
 
-    assertEqual(registered.length, 1, 'exactly one human command registered');
-    const command = registered[0];
-    assertEqual(command.name, 'trae-login', 'command name');
-    assertEqual(command.recordInput, false, 'the command does not record input');
-    assert(typeof command.handler === 'function', 'command exposes a handler');
+      // webLogin() starts its loopback listener synchronously, so the authorize
+      // URL is available within a few ticks.
+      for (let i = 0; i < 200 && !opened.length; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assertEqual(opened.length, 1, 'authorize URL handed to the opener');
 
-    const pending = command.handler();
+      const authorize = new URL(opened[0]);
+      assertEqual(authorize.host, enterprise ? 'console.enterprise.trae.cn' : 'www.trae.cn', 'authorize host');
+      assertEqual(authorize.pathname, '/authorization', 'authorize path');
+      assertEqual(authorize.searchParams.get('client_id'), 'ono9krqynydwx5', 'client id');
+      assertEqual(authorize.searchParams.get('code_challenge_method'), 'S256', 'PKCE method');
+      assert(authorize.searchParams.get('code_challenge'), 'PKCE challenge present');
+      const callback = authorize.searchParams.get('auth_callback_url');
+      assert(callback?.startsWith('http://127.0.0.1:'), `loopback callback, got ${callback}`);
 
-    // webLogin() starts its loopback listener synchronously, so the authorize
-    // URL is available within a few ticks.
-    for (let i = 0; i < 200 && !opened.length; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      // Trae answers the callback by delivering credentials directly (measured):
+      // there is no authorization code and therefore no exchange round trip.
+      const jwt = {
+        Token: 'fake-access-token-not-a-real-secret',
+        RefreshToken: 'fake-refresh-token',
+        TokenExpireAt: Date.now() + 3600_000,
+        RefreshExpireAt: Date.now() + 86_400_000,
+      };
+      const userInfo = { UserInfo: { UserID: '429404416', Name: 'tester' } };
+      const query = new URLSearchParams({
+        scope: 'saas',
+        host: enterprise ? 'https://console.enterprise.trae.cn' : 'https://api.trae.cn',
+        userJwt: JSON.stringify(jwt),
+        userInfo: JSON.stringify(userInfo),
+        refreshToken: jwt.RefreshToken,
+      });
+      const response = await realFetch(`${callback}?${query}`);
+      assertEqual(response.status, 200, 'synthetic callback accepted');
+
+      let result;
+      for (let i = 0; i < 100; i += 1) {
+        result = await (await realFetch(base + '&action=status', { headers })).json();
+        if (result.login !== 'pending') break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assertEqual(result.login, 'success', 'settings route reports success');
+      assertEqual(result.signedIn, true, 'only the selected version becomes signed in');
+      assert(!JSON.stringify(result).includes(jwt.Token), 'status does not expose credentials');
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (enterprise) {
+        const personal = JSON.parse(fs.readFileSync(CRED_FILE, 'utf8'));
+        assertEqual(personal.host, 'https://api.trae.cn', 'enterprise login preserves personal credentials');
+      }
+      assertEqual(saved.refreshToken, jwt.RefreshToken, 'refresh token persisted');
+      assertEqual(saved.token, jwt.Token, 'access token persisted');
+      assertEqual(saved.userId, '429404416', 'user id persisted');
+      assert(JSON.stringify(saved).indexOf(SCRATCH) === -1, 'no scratch path leaked into the credential');
+
+      // The callback query carries `userJwt` (Token + RefreshToken) and a bare
+      // `refreshToken`; the debug log may keep the diagnostic shape, never the
+      // secrets (dsh.so dynamic-audit finding, 0.1.6).
+      const debugLog = fs.readFileSync(path.join(SCRATCH, '.trae-proxy', 'login-debug.log'), 'utf8');
+      assert(debugLog.includes('userJwt=<redacted'), 'debug log keeps the callback key shape');
+      assert(!debugLog.includes(jwt.Token), 'access token not written to the debug log');
+      assert(!debugLog.includes(jwt.RefreshToken), 'refresh token not written to the debug log');
+      assert(!debugLog.includes('UserInfo'), 'userInfo payload not written verbatim');
+    } finally {
+      server.close();
+      mock.restore();
     }
-    assertEqual(opened.length, 1, 'authorize URL handed to the opener');
-
-    const authorize = new URL(opened[0]);
-    assertEqual(authorize.host, 'www.trae.cn', 'authorize host');
-    assertEqual(authorize.pathname, '/authorization', 'authorize path');
-    assertEqual(authorize.searchParams.get('client_id'), 'ono9krqynydwx5', 'client id');
-    assertEqual(authorize.searchParams.get('code_challenge_method'), 'S256', 'PKCE method');
-    assert(authorize.searchParams.get('code_challenge'), 'PKCE challenge present');
-    const callback = authorize.searchParams.get('auth_callback_url');
-    assert(callback?.startsWith('http://127.0.0.1:'), `loopback callback, got ${callback}`);
-
-    // Trae answers the callback by delivering credentials directly (measured):
-    // there is no authorization code and therefore no exchange round trip.
-    const jwt = {
-      Token: 'fake-access-token-not-a-real-secret',
-      RefreshToken: 'fake-refresh-token',
-      TokenExpireAt: Date.now() + 3600_000,
-      RefreshExpireAt: Date.now() + 86_400_000,
-    };
-    const userInfo = { UserInfo: { UserID: '429404416', Name: 'tester' } };
-    const query = new URLSearchParams({
-      scope: 'saas',
-      host: 'https://api.trae.cn',
-      userJwt: JSON.stringify(jwt),
-      userInfo: JSON.stringify(userInfo),
-      refreshToken: jwt.RefreshToken,
-    });
-    const response = await realFetch(`${callback}?${query}`);
-    assertEqual(response.status, 200, 'synthetic callback accepted');
-
-    const result = await pending;
-    const text = typeof result === 'string' ? result : JSON.stringify(result);
-    assert(/登录成功/.test(text), `handler reports success, got: ${text}`);
-
-    assert(fs.existsSync(CRED_FILE), `credentials written to the scratch HOME (${CRED_FILE})`);
-    const saved = JSON.parse(fs.readFileSync(CRED_FILE, 'utf8'));
-    assertEqual(saved.refreshToken, jwt.RefreshToken, 'refresh token persisted');
-    assertEqual(saved.token, jwt.Token, 'access token persisted');
-    assertEqual(saved.userId, '429404416', 'user id persisted');
-    assert(JSON.stringify(saved).indexOf(SCRATCH) === -1, 'no scratch path leaked into the credential');
-
-    // The callback query carries `userJwt` (Token + RefreshToken) and a bare
-    // `refreshToken`; the debug log may keep the diagnostic shape, never the
-    // secrets (dsh.so dynamic-audit finding, 0.1.6).
-    const debugLog = fs.readFileSync(path.join(SCRATCH, '.trae-proxy', 'login-debug.log'), 'utf8');
-    assert(debugLog.includes('userJwt=<redacted'), 'debug log keeps the callback key shape');
-    assert(!debugLog.includes(jwt.Token), 'access token not written to the debug log');
-    assert(!debugLog.includes(jwt.RefreshToken), 'refresh token not written to the debug log');
-    assert(!debugLog.includes('UserInfo'), 'userInfo payload not written verbatim');
-  } finally {
-    mock.restore();
-  }
-});
+  });
+}
 
 await test('redactSearch keeps key names and drops secret values', async () => {
   const { redactSearch } = await import('../src/trae-auth.js');
@@ -148,20 +143,6 @@ await test('redactSearch keeps key names and drops secret values', async () => {
   assert(redacted.includes('refreshToken=<redacted 6>'), `refresh token redacted, got ${redacted}`);
   assert(!redacted.includes('secret.jwt.value'), 'no jwt material survives');
   assertEqual(redactSearch(''), '', 'empty query stays empty');
-});
-
-await test('a host without the commands service degrades instead of failing', async () => {
-  const { ctx, registered } = makeCtx({ commands: false });
-  const mock = mockFetch(() => {
-    throw new Error('no upstream call expected');
-  });
-  try {
-    // Must not throw: the plugin is optional-commands.
-    plugin.apply(ctx, { credentialSource: 'oauth', ...ENV });
-    assertEqual(registered.length, 0, 'nothing registered without the service');
-  } finally {
-    mock.restore();
-  }
 });
 
 await test('a tenant host falls back to the cloudide exchange endpoint on 404', async () => {
