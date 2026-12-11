@@ -68,6 +68,10 @@ import('./lib/index.js').then((m) => {
 }).catch((err) => { console.error('  FAIL: ' + err.message); process.exit(1); });
 "
 
+echo "== smoke: settings client =="
+node test/smoke-settings-client.js
+echo "== smoke: credential selection =="
+node test/smoke-credential-selection.js
 echo "== smoke: adapter =="
 node test/smoke-adapter.js | tail -1
 echo "== smoke: client =="
